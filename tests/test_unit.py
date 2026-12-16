@@ -8,6 +8,7 @@ from gateway.config import ServerConfig
 from gateway.load_balancer import LoadBalancer
 from gateway.models import GenerateRequest
 from gateway.security import ApiKeyAuth, RateLimiter
+from gateway.server_registry import ServerRegistry
 
 
 class LoadBalancerTests(unittest.IsolatedAsyncioTestCase):
@@ -38,6 +39,15 @@ class LoadBalancerTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(chosen, ["server-a", "server-b", "server-b", "server-b"])
 
+    async def test_concurrent_selection_is_thread_safe(self) -> None:
+        balancer = LoadBalancer("round_robin")
+        chosen = await asyncio.gather(
+            *(balancer.choose(self.servers) for _ in range(20))
+        )
+        ids = [server.server_id for server in chosen]
+        self.assertEqual(ids.count("server-a"), 10)
+        self.assertEqual(ids.count("server-b"), 10)
+
 
 class CacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_cache_fails_open(self) -> None:
@@ -47,6 +57,37 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         payload = {"prompt": "hello"}
         self.assertIsNone(await cache.get(payload))
         await cache.set(payload, {"response": "hello"})
+        await cache.close()
+
+    async def test_cache_hit_and_miss(self) -> None:
+        class FakeRedis:
+            def __init__(self) -> None:
+                self.values = {}
+
+            async def get(self, key: str):
+                return self.values.get(key)
+
+            async def set(self, key: str, value: str, ex: int) -> None:
+                self.values[key] = value
+
+            async def aclose(self) -> None:
+                return None
+
+        cache = ResponseCache()
+        cache.enabled = True
+        cache._redis = FakeRedis()
+        payload = {
+            "model": "qwen2.5:1.5b",
+            "prompt": "hello",
+            "max_tokens": 128,
+            "temperature": 0.7,
+        }
+        self.assertIsNone(await cache.get(payload))
+        await cache.set(payload, {"response": "cached answer"})
+        self.assertEqual(
+            await cache.get(payload),
+            {"response": "cached answer"},
+        )
         await cache.close()
 
 
@@ -81,6 +122,41 @@ class RateLimiterTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_rate_limiter(self) -> None:
         limiter = RateLimiter(0, 60)
         await limiter.check(type("Request", (), {"headers": {}, "client": None})())
+
+    async def test_rate_limit_is_enforced(self) -> None:
+        limiter = RateLimiter(1, 60)
+
+        class Client:
+            host = "127.0.0.1"
+
+        request = type(
+            "Request",
+            (),
+            {"headers": {}, "client": Client()},
+        )()
+        await limiter.check(request)
+        with self.assertRaises(HTTPException) as raised:
+            await limiter.check(request)
+        self.assertEqual(raised.exception.status_code, 429)
+
+
+class ServerRegistryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failure_and_recovery_state(self) -> None:
+        registry = ServerRegistry([
+            ServerConfig("server-a", "http://a", "model-a", 1),
+        ])
+        await registry.mark_failed("server-a", "connection timeout")
+        self.assertFalse(registry.states["server-a"].healthy)
+        self.assertEqual(
+            registry.states["server-a"].consecutive_failures,
+            1,
+        )
+        await registry.mark_recovered("server-a")
+        self.assertTrue(registry.states["server-a"].healthy)
+        self.assertEqual(
+            registry.states["server-a"].consecutive_failures,
+            0,
+        )
 
 
 if __name__ == "__main__":

@@ -93,6 +93,20 @@ class ServerRegistry:
         ]
         return matches
 
+    async def mark_failed(self, server_id: str, error: str) -> None:
+        state = self.states[server_id]
+        async with self._lock:
+            state.healthy = False
+            state.last_error = error
+            state.consecutive_failures += 1
+
+    async def mark_recovered(self, server_id: str) -> None:
+        state = self.states[server_id]
+        async with self._lock:
+            state.healthy = True
+            state.last_error = None
+            state.consecutive_failures = 0
+
     def status(self) -> dict:
         return {
             server_id: {

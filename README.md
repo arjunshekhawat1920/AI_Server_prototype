@@ -90,7 +90,7 @@ ollama list
 Optional Phi installation:
 
 ```powershell
-ollama pull phi3.5:mini
+ollama pull phi3.5:latest
 ```
 
 Do not run both real model copies simultaneously on the 4 GB GPU. Configure
@@ -123,7 +123,7 @@ Server 2 — Phi instead of simulation:
 ```powershell
 $env:SERVER_ID="ai-server-2"
 $env:MODEL_MODE="ollama"
-$env:MODEL_NAME="phi3.5:mini"
+$env:MODEL_NAME="phi3.5:latest"
 $env:OLLAMA_BASE_URL="http://127.0.0.1:11434"
 $env:MODEL_CONTEXT_LENGTH="2048"
 .\venv\Scripts\python.exe -m uvicorn inference_server.main:app --host 127.0.0.1 --port 8002
@@ -133,7 +133,7 @@ Gateway:
 
 ```powershell
 $env:AI_SERVERS="ai-server-1=http://127.0.0.1:8001,ai-server-2=http://127.0.0.1:8002"
-$env:SERVER_MODELS="ai-server-1=qwen2.5:1.5b,ai-server-2=phi3.5:mini"
+$env:SERVER_MODELS="ai-server-1=qwen2.5:1.5b,ai-server-2=phi3.5:latest"
 $env:ROUTING_STRATEGY="round_robin"
 .\venv\Scripts\python.exe -m uvicorn gateway.main:app --host 127.0.0.1 --port 8000
 ```

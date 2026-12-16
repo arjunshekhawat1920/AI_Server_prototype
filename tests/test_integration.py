@@ -44,11 +44,11 @@ def post_json(url: str, payload: dict) -> tuple[int, dict]:
 
 def get_text(url: str) -> tuple[int, str]:
     try:
-            with urlopen(url, timeout=2) as response:
-                return response.status, response.read().decode("utf-8")
+        with urlopen(url, timeout=2) as response:
+            return response.status, response.read().decode("utf-8")
     except HTTPError as error:
-            with error:
-                return error.code, error.read().decode("utf-8")
+        with error:
+            return error.code, error.read().decode("utf-8")
 
 
 class GatewayIntegrationTests(unittest.TestCase):

@@ -27,7 +27,7 @@ services:
     environment:
       SERVER_ID: ai-server-2
       MODEL_MODE: ollama
-      MODEL_NAME: phi3.5:mini
+      MODEL_NAME: phi3.5:latest
       OLLAMA_BASE_URL: http://host.docker.internal:11434
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -41,7 +41,7 @@ services:
       dockerfile: Dockerfile.gateway
     environment:
       AI_SERVERS: ai-server-1=http://inference-1:8001,ai-server-2=http://inference-2:8001
-      SERVER_MODELS: ai-server-1=qwen2.5:1.5b,ai-server-2=phi3.5:mini
+      SERVER_MODELS: ai-server-1=qwen2.5:1.5b,ai-server-2=phi3.5:latest
       ROUTING_STRATEGY: round_robin
       CACHE_ENABLED: "true"
       REDIS_URL: redis://redis:6379/0

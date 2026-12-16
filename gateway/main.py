@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import os
 import time
@@ -74,26 +73,43 @@ app = FastAPI(
 
 @app.middleware("http")
 async def limit_request_size(request: Request, call_next):
+    request_id = str(uuid.uuid4())
+    request.state.request_id = request_id
+    started = time.monotonic()
     max_bytes = int(os.getenv("MAX_REQUEST_BYTES", "65536"))
     content_length = request.headers.get("content-length")
     if content_length and int(content_length) > max_bytes:
-        return JSONResponse(
+        response = JSONResponse(
             status_code=413,
             content={
                 "detail": {
                     "message": "Request body is too large",
-                    "request_id": str(uuid.uuid4()),
+                    "request_id": request_id,
                 }
             },
         )
-    return await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    logger.info(
+        "request_completed request_id=%s method=%s path=%s status=%s "
+        "latency_ms=%.2f",
+        request_id,
+        request.method,
+        request.url.path,
+        response.status_code,
+        (time.monotonic() - started) * 1000,
+    )
+    return response
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(
-    _request: Request, error: RequestValidationError
+    request: Request, error: RequestValidationError
 ) -> JSONResponse:
-    request_id = str(uuid.uuid4())
+    request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
     details = []
     for item in error.errors():
         details.append({
@@ -115,9 +131,9 @@ async def validation_exception_handler(
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(
-    _request: Request, error: HTTPException
+    request: Request, error: HTTPException
 ) -> JSONResponse:
-    request_id = str(uuid.uuid4())
+    request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
     detail = error.detail
     if isinstance(detail, dict):
         payload = detail
@@ -265,10 +281,18 @@ async def generate(
                         gateway_latency.observe(time.monotonic() - started)
                         return JSONResponse(status_code=200, content=payload)
 
+                    await registry.mark_failed(
+                        server.server_id,
+                        f"HTTP {response.status_code}",
+                    )
                     failures.append(
                         f"{server.server_id} returned HTTP {response.status_code}"
                     )
                 except (httpx.HTTPError, ValueError) as error:
+                    await registry.mark_failed(
+                        server.server_id,
+                        str(error),
+                    )
                     failures.append(
                         f"{server.server_id} could not complete the request: {error}"
                     )
