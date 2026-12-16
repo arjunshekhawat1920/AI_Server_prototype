@@ -42,6 +42,15 @@ def post_json(url: str, payload: dict) -> tuple[int, dict]:
             return error.code, json.loads(error.read())
 
 
+def get_text(url: str) -> tuple[int, str]:
+    try:
+            with urlopen(url, timeout=2) as response:
+                return response.status, response.read().decode("utf-8")
+    except HTTPError as error:
+            with error:
+                return error.code, error.read().decode("utf-8")
+
+
 class GatewayIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -78,6 +87,10 @@ class GatewayIntegrationTests(unittest.TestCase):
         gateway_environment["AI_SERVERS"] = ",".join(
             f"ai-server-{index}=http://127.0.0.1:{port}"
             for index, port in enumerate(cls.server_ports, start=1)
+        )
+        gateway_environment["SERVER_MODELS"] = (
+            "ai-server-1=simulated-backend,"
+            "ai-server-2=simulated-backend"
         )
         cls.gateway_process = subprocess.Popen(
             [
@@ -131,10 +144,18 @@ class GatewayIntegrationTests(unittest.TestCase):
             time.sleep(0.2)
         raise RuntimeError(f"Service did not become ready: {url}") from last_error
 
-    def generate(self, client_name: str) -> tuple[int, dict]:
+    def generate(
+        self, client_name: str, model: str | None = None
+    ) -> tuple[int, dict]:
+        payload = {
+            "client_name": client_name,
+            "prompt": f"Hello from {client_name}",
+        }
+        if model is not None:
+            payload["model"] = model
         return post_json(
             f"{self.gateway_url}/v1/generate",
-            {"client_name": client_name, "prompt": f"Hello from {client_name}"},
+            payload,
         )
 
     def test_01_requests_from_two_apps_are_load_balanced(self) -> None:
@@ -173,6 +194,23 @@ class GatewayIntegrationTests(unittest.TestCase):
 
         self.assertEqual(status, 422)
         self.assertIn("detail", response)
+
+    def test_03_model_aware_routing_and_metrics(self) -> None:
+        status, response = self.generate(
+            "Application C", model="simulated-backend"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(response["model"], "simulated-backend")
+
+        status, response = self.generate(
+            "Application C", model="qwen2.5:1.5b"
+        )
+        self.assertEqual(status, 404)
+        self.assertIn("No healthy server provides model", response["detail"]["message"])
+
+        status, metrics = get_text(f"{self.gateway_url}/metrics")
+        self.assertEqual(status, 200)
+        self.assertGreater(len(metrics), 0)
 
     def test_04_failed_server_is_skipped(self) -> None:
         self.stop_process(self.server_processes[0])

@@ -1,0 +1,46 @@
+{
+  "title": "AI Inference Gateway",
+  "panels": [
+    {
+      "title": "Gateway requests",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "rate(ai_gateway_requests_total[5m])"
+        }
+      ],
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0}
+    },
+    {
+      "title": "Server health",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "ai_gateway_server_health"
+        }
+      ],
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0}
+    },
+    {
+      "title": "Inference latency",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(ai_gateway_inference_latency_seconds_bucket[5m]))"
+        }
+      ],
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}
+    },
+    {
+      "title": "CPU and RAM usage",
+      "type": "timeseries",
+      "targets": [
+        {"expr": "ai_gateway_cpu_usage_percent"},
+        {"expr": "ai_gateway_ram_usage_percent"}
+      ],
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}
+    }
+  ],
+  "schemaVersion": 39,
+  "version": 1
+}

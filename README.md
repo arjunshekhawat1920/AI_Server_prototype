@@ -1,256 +1,311 @@
 # Centralized AI Inference Prototype
 
-A FastAPI gateway accepts requests from multiple applications and distributes
-them across two independent inference-server processes. On this Windows laptop,
-server 1 can call a real Qwen2.5 1.5B model served by Ollama; server 2 stays
-simulated to keep resource use bounded. Simulated responses are explicitly
-labelled and never reported as model inference.
+A FastAPI gateway routes applications to independent inference servers. It
+supports multiple server-specific models, health-aware load balancing,
+failover, API authentication, rate limiting, Redis caching, and Prometheus
+metrics. Ollama integration remains supported on Windows.
 
 ## Architecture
 
 ```mermaid
-flowchart TD
+flowchart LR
     A[Application A] --> G[FastAPI Gateway]
     B[Application B] --> G
-    G --> R[Health-aware round-robin router]
-    R --> S1[Inference Server 1<br/>independent process]
-    R --> S2[Inference Server 2<br/>independent process]
-    S1 --> M1[Ollama / vLLM / simulator]
-    S2 --> M2[Ollama / vLLM / simulator]
+    C[Application C] --> G
+    G --> R[Registry and load balancer]
+    R --> S1[Inference Server 1<br/>Qwen 2.5 1.5B / Ollama]
+    R --> S2[Inference Server 2<br/>Phi-3.5 Mini / Ollama]
+    R --> S3[Optional simulated server]
+    G --> D[(Optional Redis)]
+    G --> P[/Prometheus metrics/]
 ```
 
-Both server processes expose the same API and have independent identities.
-This laptop runs one Ollama-backed model and one simulator; a replicated
-deployment should configure the same model independently on both real backends.
+## Implemented features
 
-## Technology and files
+- Pydantic request validation and unique request IDs.
+- API key authentication and in-memory rate limiting.
+- Round-robin, least-loaded, and weighted routing.
+- Model-aware routing using server health/model metadata.
+- Automatic health checks, readiness checks, failover, and recovery detection.
+- Optional Redis response caching.
+- Prometheus metrics and actual CPU, RAM, and optional NVIDIA GPU metrics.
+- Ollama, vLLM, and explicit simulated backends.
+- Dockerfiles and Docker Compose for gateway, inference apps, Redis,
+  Prometheus, and Grafana.
+- Swagger/OpenAPI documentation.
 
-- Python 3.14, FastAPI, Uvicorn, Pydantic, and HTTPX.
-- [gateway/main.py](gateway/main.py): validated gateway API, request IDs,
-  backend health checks, forwarding, and failover.
-- [gateway/load_balancer.py](gateway/load_balancer.py): concurrency-safe
-  round-robin selection from the currently healthy servers.
-- [gateway/config.py](gateway/config.py): environment-based server URLs and
-  timeouts.
-- [inference_server/main.py](inference_server/main.py): one reusable
-  inference-server app. Run it twice with different `SERVER_ID` values and
-  ports. `MODEL_MODE=ollama` calls a local Ollama model, `MODEL_MODE=vllm`
-  calls a vLLM OpenAI-compatible endpoint, and `MODEL_MODE=simulated` returns
-  an explicitly labelled demonstration response.
-- [tests/test_integration.py](tests/test_integration.py): starts real local
-  service processes and checks distribution, request IDs, and failure cases.
-- [.env.example](.env.example): example settings; copy values into each
-  terminal's environment (the sample is not auto-loaded).
+## Folder structure
 
-## Concepts
-
-1. **LLM:** a large language model predicts and generates text from input
-   tokens.
-2. **Inference engine:** software that loads model weights and runs the
-   computation needed to generate output. vLLM is an inference engine and
-   serving runtime, not a model.
-3. **vLLM:** serves a model behind an API and manages generation scheduling and
-   GPU memory for concurrent requests.
-4. **Continuous batching:** vLLM can add new requests to a running batch as
-   other requests finish, improving accelerator utilization and throughput.
-5. **PagedAttention:** vLLM's attention mechanism manages key/value cache
-   blocks in pages rather than requiring one contiguous allocation per
-   request, helping reduce memory waste.
-6. **KV Cache:** stores attention keys and values from previous tokens so
-   generation does not recompute the full prompt at every step.
-7. **Per-request state:** each generation needs its own prompt/context,
-   sampling parameters, and KV-cache state. The inference runtime keeps these
-   separate even while it batches work.
-8. **Replicas:** each inference server has its own process and model copy.
-   Replicas can increase aggregate request capacity and allow service to
-   continue when one replica is unavailable; they do not share a single
-   model's memory.
-9. **Load balancing:** the gateway probes configured servers and picks the next
-   server from the healthy set in round-robin order.
-10. **Failover:** unhealthy servers are excluded before routing. If a server
-    fails after its health check, the gateway tries the other healthy server.
-    No healthy server yields HTTP 503; failed upstream attempts yield HTTP 502.
-
-The simulator does not implement LLM generation, continuous batching,
-PagedAttention, or a KV cache. Those are inference-engine responsibilities;
-simulator responses are marked `SIMULATED`.
-
-## Install
-
-From PowerShell in the project folder:
-
-```powershell
-.\venv\Scripts\python.exe -m pip install -r requirements.txt
+```text
+gateway/
+  main.py             FastAPI gateway and request lifecycle
+  models.py           Shared gateway request/response models
+  config.py           Environment configuration
+  load_balancer.py    Round-robin, least-loaded, and weighted strategies
+  server_registry.py  Server state, health, models, and availability
+  health_monitor.py   Background health checks
+  cache.py            Optional Redis cache
+  metrics.py          Prometheus and host metrics
+  security.py         API-key authentication and rate limiting
+inference_server/
+  main.py             Independent Ollama/vLLM/simulated backend
+monitoring/
+  Prometheus and Grafana configuration
+tests/
+  test_integration.py
+Dockerfile.gateway
+Dockerfile.inference
+docker-compose.yml
 ```
 
-Alternatively, create a fresh virtual environment with Python 3.11+ and use
-`python -m pip install -r requirements.txt`.
+## Hardware constraints
 
-## Run the three local services
+This development machine has an RTX 3050 Laptop GPU with 4 GB VRAM and 16 GB
+RAM. Qwen 2.5 1.5B is practical; Phi-3.5 Mini is larger and should not be
+started alongside Qwen on this GPU. Ollama is a runtime, while Qwen and
+Phi-3.5 are separate model weights.
 
-Open three PowerShell terminals in this folder. Run one command per terminal.
+The project does **not** download or automatically load models. The operator
+must pull and start models in the capacity that the hardware supports.
+Use Server 1 with Qwen, Server 2 with Phi, or use Server 2 as a simulated
+backend during limited-memory development.
 
-This laptop reports an NVIDIA RTX 3050 Laptop GPU with 4 GB VRAM (about 3.2 GB
-free during inspection), 15.3 GB system RAM (about 4.5 GB free), and Windows
-11. Native vLLM is not a suitable Windows inference runtime here. One small
-quantized model is practical; two copies are not a safe memory target.
+## Windows installation
 
-Install Ollama for Windows and pull the small quantized model:
+Requirements: Python 3.11+ and Ollama for Windows.
 
 ```powershell
 winget install --id Ollama.Ollama --exact
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
 ollama pull qwen2.5:1.5b
-ollama run qwen2.5:1.5b "Reply with one sentence confirming you are ready."
 ```
 
-Ollama uses llama.cpp-based inference and supports this machine's Windows
-environment. Qwen2.5 1.5B Instruct is a pretrained Apache-2.0 model. The
-downloaded Ollama build is a 986 MB GGUF with Q4_K_M quantization. During a
-real generation, Ollama reported the model running on the GPU and used about
-2.0 GB of VRAM, leaving about 1.95 GB free. That is not enough headroom to
-safely load a second copy, so only server 1 uses the real model. The Ollama app
-normally starts its local service; if needed, start it separately with
-`ollama serve`. If an existing VS Code terminal cannot find `ollama`, restart
-VS Code or run the executable from
-`$env:LOCALAPPDATA\Programs\Ollama\ollama.exe`.
-
-**Terminal 1 — real model on inference server 1**
+Check the server list and VRAM before attempting Phi:
 
 ```powershell
-$env:SERVER_ID = "ai-server-1"
-$env:MODEL_MODE = "ollama"
-$env:MODEL_NAME = "qwen2.5:1.5b"
-$env:OLLAMA_BASE_URL = "http://127.0.0.1:11434"
-$env:MODEL_CONTEXT_LENGTH = "2048"
+nvidia-smi
+ollama list
+```
+
+Optional Phi installation:
+
+```powershell
+ollama pull phi3.5:mini
+```
+
+Do not run both real model copies simultaneously on the 4 GB GPU. Configure
+only one model as active unless sufficient offloading capacity is available.
+
+## Run locally
+
+Server 1 — Qwen:
+
+```powershell
+$env:SERVER_ID="ai-server-1"
+$env:MODEL_MODE="ollama"
+$env:MODEL_NAME="qwen2.5:1.5b"
+$env:OLLAMA_BASE_URL="http://127.0.0.1:11434"
+$env:MODEL_CONTEXT_LENGTH="2048"
 .\venv\Scripts\python.exe -m uvicorn inference_server.main:app --host 127.0.0.1 --port 8001
 ```
 
-**Terminal 2 — inference server 2**
+Server 2 — simulated for development:
 
 ```powershell
-$env:SERVER_ID = "ai-server-2"
-$env:MODEL_MODE = "simulated"
-$env:MODEL_NAME = "simulated-backend"
+$env:SERVER_ID="ai-server-2"
+$env:MODEL_MODE="simulated"
+$env:MODEL_NAME="simulated-backend"
 .\venv\Scripts\python.exe -m uvicorn inference_server.main:app --host 127.0.0.1 --port 8002
 ```
 
-**Terminal 3 — gateway**
+Server 2 — Phi instead of simulation:
 
 ```powershell
-$env:AI_SERVERS = "ai-server-1=http://127.0.0.1:8001,ai-server-2=http://127.0.0.1:8002"
-$env:REQUEST_TIMEOUT_SECONDS = "120"
+$env:SERVER_ID="ai-server-2"
+$env:MODEL_MODE="ollama"
+$env:MODEL_NAME="phi3.5:mini"
+$env:OLLAMA_BASE_URL="http://127.0.0.1:11434"
+$env:MODEL_CONTEXT_LENGTH="2048"
+.\venv\Scripts\python.exe -m uvicorn inference_server.main:app --host 127.0.0.1 --port 8002
+```
+
+Gateway:
+
+```powershell
+$env:AI_SERVERS="ai-server-1=http://127.0.0.1:8001,ai-server-2=http://127.0.0.1:8002"
+$env:SERVER_MODELS="ai-server-1=qwen2.5:1.5b,ai-server-2=phi3.5:mini"
+$env:ROUTING_STRATEGY="round_robin"
 .\venv\Scripts\python.exe -m uvicorn gateway.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open Swagger UI at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
-Use `POST /v1/generate` with:
+Open Swagger at <http://127.0.0.1:8000/docs>.
+
+## API
+
+### Generate
+
+`POST /v1/generate`
 
 ```json
 {
   "client_name": "Application A",
-  "prompt": "Explain what an inference server does.",
-  "max_tokens": 128
+  "prompt": "Explain inference batching.",
+  "max_tokens": 128,
+  "model": "qwen2.5:1.5b",
+  "temperature": 0.7,
+  "top_p": 1.0
 }
 ```
 
-Repeat with `client_name` set to `Application B`. With two healthy servers,
-the first request reaches Qwen/Ollama and the next reaches the simulator.
-Responses include the generated request ID, originating client name, serving
-server ID, model, backend mode, and response. Real responses have mode
-`ollama`; simulated responses have mode `simulated` and an explicit
-`SIMULATED` marker. `GET /servers` checks the actual configured model is
-installed before reporting the Ollama-backed server healthy;
-`GET /health` checks the gateway itself. Input is validated (non-empty prompt
-and client name, bounded prompt length and token count; whitespace-only names
-or prompts are rejected).
+`model` is optional. When omitted, the gateway selects a compatible healthy
+server using its configured strategy. When specified, only a server advertising
+that model can be selected. A no-compatible-model response is HTTP 404.
 
-Example generated by the real model through the gateway:
+Example success response:
 
 ```json
 {
+  "request_id": "generated-uuid",
+  "client_name": "Application A",
   "server_id": "ai-server-1",
   "model": "qwen2.5:1.5b",
   "mode": "ollama",
-  "response": "A large language model processes and generates human-like text by understanding vast amounts of natural language data."
+  "response": "Generated text"
 }
 ```
 
-## Demonstrate balancing and failover
+### Operations
 
-- Send successive requests from the Swagger UI: with both servers healthy the
-  selected server alternates.
-- Stop the server-1 terminal with Ctrl+C. `GET /servers` shows it unhealthy;
-  new requests go to server 2.
-- Stop server 2 as well. A generate request returns HTTP 503 with a useful
-  message and its request ID.
-- Restart either server to restore it to the healthy pool.
+- `GET /health` gateway liveness.
+- `GET /ready` gateway readiness and healthy server list.
+- `GET /servers` server health and model metadata.
+- `GET /metrics` Prometheus metrics.
+- `GET /inference-server/ready` is not gateway-prefixed; use server `/ready`.
 
-The gateway health-checks before each generate request, so recovery is
-automatically detected. A failure between health check and generation triggers
-an attempt to use another server that passed that check.
+## Authentication and rate limiting
 
-## Automated end-to-end tests
+Authentication is disabled when `API_KEYS` is empty for backward-compatible
+local use. Set it to a comma-separated value to require `X-API-Key`:
 
-The test runner starts both independent inference processes and the gateway,
-then stops them as needed to demonstrate routing and failures:
+```powershell
+$env:API_KEYS="dev-key-a,dev-key-b"
+```
+
+Rate limiting is keyed by API key or client IP:
+
+```text
+RATE_LIMIT_REQUESTS=60
+RATE_LIMIT_WINDOW_SECONDS=60
+```
+
+Set `RATE_LIMIT_REQUESTS=0` to disable it.
+
+## Load balancing
+
+- `round_robin`: rotates compatible healthy servers.
+- `least_loaded`: chooses the server with fewer active requests and lower
+  recent average latency.
+- `weighted`: uses `SERVER_WEIGHTS`, for example
+  `ai-server-1=3,ai-server-2=1`.
+
+Server selection is thread-safe and always excludes unhealthy servers.
+Model-aware filtering occurs before strategy selection.
+
+## Health and failover
+
+The gateway periodically checks each server's `/ready` endpoint. `/health` is
+kept as a liveness endpoint and remains a fallback for compatible legacy
+servers. Failed upstream attempts are retried only across the bounded
+compatible server list. Retry count never exceeds the healthy server count.
+
+## Redis caching
+
+Caching is disabled by default:
+
+```text
+CACHE_ENABLED=true
+CACHE_TTL_SECONDS=300
+REDIS_URL=redis://127.0.0.1:6379/0
+```
+
+Cache keys include model, prompt, max tokens, temperature, top-p, and client
+name. Redis failures are handled gracefully and fall back to inference.
+Cache hits and misses are exported through Prometheus.
+
+## Monitoring
+
+`GET /metrics` exports request counts, server/model counts, latency,
+active requests, failovers, cache hits/misses, server health, CPU and RAM
+usage, and NVIDIA GPU values when `nvidia-smi` is available.
+GPU data is not fabricated: no values are reported when NVIDIA tools are
+unavailable.
+
+Prometheus: <http://127.0.0.1:9090>
+Grafana: <http://127.0.0.1:3000>
+
+## Docker
+
+Docker is optional. On Windows, the local Ollama service remains outside
+Docker and is addressed through `host.docker.internal`.
+
+```powershell
+docker compose up --build
+```
+
+Set API keys before starting:
+
+```powershell
+$env:API_KEYS="dev-key-a"
+docker compose up --build
+```
+
+The compose stack contains gateway, two inference app containers, Redis,
+Prometheus, and Grafana. Docker app containers do not automatically download
+Ollama models. Pull models locally and ensure the host Ollama service exposes
+it to the containers.
+
+## Testing
+
+Run the integration suite:
 
 ```powershell
 .\venv\Scripts\python.exe -m unittest -v
 ```
 
-## Real vLLM backend (Linux/NVIDIA host)
+Tests use mock/simulated services and do not download or run model weights.
 
-vLLM is designed for supported Linux/NVIDIA environments; Windows-native
-installation is not the intended path, so the local Windows model uses Ollama
-(llama.cpp) instead. For two actual model replicas, use two Linux/NVIDIA hosts
-or one GPU host with enough VRAM for both model copies and KV caches. Check the
-vLLM installation guide and model-specific memory requirements for the
-selected GPU and model.
+## Environment variables
 
-On each Linux inference host, install a compatible vLLM build and start one
-OpenAI-compatible server, for example:
+| Variable | Default | Purpose |
+|---|---|---|
+| `AI_SERVERS` | two localhost servers | `id=url` server registry |
+| `SERVER_MODELS` | empty | Server-to-model mapping |
+| `SERVER_WEIGHTS` | 1 each | Weighted routing weights |
+| `ROUTING_STRATEGY` | `round_robin` | Routing algorithm |
+| `REQUEST_TIMEOUT_SECONDS` | `30` | Inference forwarding timeout |
+| `HEALTH_TIMEOUT_SECONDS` | `1` | Health-check timeout |
+| `HEALTH_CHECK_INTERVAL_SECONDS` | `5` | Background health interval |
+| `API_KEYS` | empty | Enabled only when set |
+| `RATE_LIMIT_REQUESTS` | `60` | Requests per window |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Rate-limit window |
+| `CACHE_ENABLED` | `false` | Redis caching toggle |
+| `CACHE_TTL_SECONDS` | `300` | Cache lifetime |
+| `REDIS_URL` | local Redis | Redis connection |
+| `MAX_REQUEST_BYTES` | `65536` | Maximum body size |
+| `MODEL_MODE` | `simulated` | `ollama`, `vllm`, or `simulated` |
+| `MODEL_NAME` | mode-dependent | Configured model identifier |
+| `OLLAMA_BASE_URL` | local Ollama | Ollama API |
+| `VLLM_BASE_URL` | local vLLM | vLLM API |
+| `MODEL_CONTEXT_LENGTH` | `2048` | Ollama context length |
+| `INFERENCE_TIMEOUT_SECONDS` | `120` | Backend generation timeout |
 
-```bash
-vllm serve Qwen/Qwen2.5-0.5B-Instruct --host 0.0.0.0 --port 8000
-```
+## Known limitations
 
-The example model is intentionally small, but still verify its VRAM needs and
-vLLM/CUDA compatibility before downloading or serving it. On each host, run
-this project's inference app with `MODEL_MODE=vllm`, `MODEL_NAME` set to the
-served model name, a unique `SERVER_ID`, and `VLLM_BASE_URL` pointing to that
-host's local vLLM endpoint. Configure the gateway's `AI_SERVERS` with the two
-inference-app URLs. This creates two independent model-serving processes; do
-not point both replicas at one vLLM process if demonstrating model replication.
-
-Alternatively, to add a second real Ollama replica, install Ollama and pull
-`qwen2.5:1.5b` on the second GPU machine. Copy this project there, then start
-its inference API on port 8002 (Ollama can remain bound to localhost):
-
-```bash
-export SERVER_ID=ai-server-2
-export MODEL_MODE=ollama
-export MODEL_NAME=qwen2.5:1.5b
-export OLLAMA_BASE_URL=http://127.0.0.1:11434
-python -m uvicorn inference_server.main:app --host 0.0.0.0 --port 8002
-```
-
-For two machines, expose each inference-app port to the gateway host only over
-a trusted network/VPN (and add TLS/authentication before any wider exposure).
-Set `AI_SERVERS` to the two reachable host URLs, for example
-`ai-server-1=http://10.0.0.11:8001,ai-server-2=http://10.0.0.12:8001`.
-
-For production, add authentication, TLS, durable request/metrics logging,
-capacity-aware routing, graceful shutdown, and more robust health/readiness
-checks. This prototype is intentionally local and unauthenticated.
-
-## Short supervisor explanation
-
-“This prototype centralizes AI requests behind a FastAPI gateway. Two separate
-inference-server processes expose the same API, and a health-aware round-robin
-router alternates requests between healthy servers. On this Windows laptop,
-one server performs real inference using Qwen2.5 1.5B through Ollama; the
-second returns an explicitly labelled simulated response because the laptop's
-4 GB GPU and available memory are reserved for a single real model instance.
-Every request gets a unique ID, and the gateway fails over to the remaining
-healthy server. The same API can connect to separate vLLM replicas on
-appropriately sized Linux/GPU hosts.”
+- In-memory rate limits reset when the gateway restarts and are not shared
+  across gateway replicas.
+- API keys are not designed for public exposure without HTTPS.
+- Redis is optional and caching stores exact request combinations.
+- The 4 GB laptop GPU cannot safely host both real models concurrently.
+- vLLM is not a Windows-native deployment target for this prototype.
+- Production deployment should add TLS, secret management, durable audit
+  logs, queue-based overload control, and centralized tracing.

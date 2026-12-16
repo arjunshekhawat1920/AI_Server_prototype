@@ -1,0 +1,80 @@
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+
+  inference-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.inference
+    environment:
+      SERVER_ID: ai-server-1
+      MODEL_MODE: ollama
+      MODEL_NAME: qwen2.5:1.5b
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8001:8001"
+    restart: unless-stopped
+
+  inference-2:
+    build:
+      context: .
+      dockerfile: Dockerfile.inference
+    environment:
+      SERVER_ID: ai-server-2
+      MODEL_MODE: ollama
+      MODEL_NAME: phi3.5:mini
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8002:8001"
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    environment:
+      AI_SERVERS: ai-server-1=http://inference-1:8001,ai-server-2=http://inference-2:8001
+      SERVER_MODELS: ai-server-1=qwen2.5:1.5b,ai-server-2=phi3.5:mini
+      ROUTING_STRATEGY: round_robin
+      CACHE_ENABLED: "true"
+      REDIS_URL: redis://redis:6379/0
+      API_KEYS: ${API_KEYS:-}
+    depends_on:
+      - redis
+      - inference-1
+      - inference-2
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - gateway
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - ./monitoring/grafana-datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml:ro
+      - ./monitoring/grafana-dashboard-provider.yml:/etc/grafana/provisioning/dashboards/provider.yml:ro
+      - ./monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/ai-inference.json:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped

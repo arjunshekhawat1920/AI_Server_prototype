@@ -14,6 +14,9 @@ MODEL_NAME = os.getenv("MODEL_NAME", DEFAULT_MODEL_NAME)
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 MODEL_CONTEXT_LENGTH = int(os.getenv("MODEL_CONTEXT_LENGTH", "2048"))
 VLLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+INFERENCE_TIMEOUT_SECONDS = float(
+    os.getenv("INFERENCE_TIMEOUT_SECONDS", "120")
+)
 
 if MODEL_MODE not in {"simulated", "ollama", "vllm"}:
     raise ValueError("MODEL_MODE must be 'simulated', 'ollama', or 'vllm'")
@@ -30,6 +33,9 @@ class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=8000)
     max_tokens: int = Field(default=128, ge=1, le=2048)
     request_id: str = Field(min_length=1)
+    model: str | None = Field(default=None, max_length=200)
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    top_p: float = Field(default=1.0, ge=0.0, le=1.0)
 
     @field_validator("client_name", "prompt")
     @classmethod
@@ -64,6 +70,21 @@ async def backend_is_ready() -> bool:
 
 @app.get("/health")
 async def health() -> JSONResponse:
+    """Liveness endpoint; does not require the backing runtime."""
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "alive",
+            "server_id": SERVER_ID,
+            "mode": MODEL_MODE,
+            "model": MODEL_NAME,
+        },
+    )
+
+
+@app.get("/ready")
+async def ready() -> JSONResponse:
+    """Readiness endpoint; verifies the configured backend/model."""
     ready = await backend_is_ready()
     return JSONResponse(
         status_code=200 if ready else 503,
@@ -76,6 +97,20 @@ async def health() -> JSONResponse:
     )
 
 
+@app.get("/v1/models")
+async def models() -> dict:
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": MODEL_NAME,
+                "server_id": SERVER_ID,
+                "mode": MODEL_MODE,
+            }
+        ],
+    }
+
+
 @app.post("/v1/generate")
 async def generate(request: GenerateRequest) -> dict[str, str]:
     if MODEL_MODE == "simulated":
@@ -84,7 +119,9 @@ async def generate(request: GenerateRequest) -> dict[str, str]:
         )
     else:
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient(
+                timeout=INFERENCE_TIMEOUT_SECONDS
+            ) as client:
                 if MODEL_MODE == "ollama":
                     response = await client.post(
                         f"{OLLAMA_BASE_URL}/api/chat",
@@ -97,6 +134,8 @@ async def generate(request: GenerateRequest) -> dict[str, str]:
                             "options": {
                                 "num_ctx": MODEL_CONTEXT_LENGTH,
                                 "num_predict": request.max_tokens,
+                                "temperature": request.temperature,
+                                "top_p": request.top_p,
                             },
                         },
                     )
@@ -111,6 +150,8 @@ async def generate(request: GenerateRequest) -> dict[str, str]:
                                 {"role": "user", "content": request.prompt}
                             ],
                             "max_tokens": request.max_tokens,
+                            "temperature": request.temperature,
+                            "top_p": request.top_p,
                         },
                     )
                     response.raise_for_status()
