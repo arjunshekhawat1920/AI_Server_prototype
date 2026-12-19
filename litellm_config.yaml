@@ -1,0 +1,23 @@
+model_list:
+  - model_name: ollama-qwen
+    litellm_params:
+      model: "ollama_chat/${OLLAMA_QWEN_MODEL}"
+      api_base: "${OLLAMA_BASE_URL}"
+  - model_name: ollama-qwen-1.5b
+    litellm_params:
+      model: "ollama_chat/${OLLAMA_LEGACY_MODEL}"
+      api_base: "${OLLAMA_BASE_URL}"
+  - model_name: llamacpp-smollm
+    litellm_params:
+      model: "openai/${LLAMACPP_MODEL_NAME}"
+      api_base: "${LLAMACPP_API_BASE}"
+      api_key: "${LLAMACPP_API_KEY}"
+  - model_name: vllm-qwen
+    litellm_params:
+      model: "openai/${VLLM_MODEL_NAME}"
+      api_base: "${VLLM_API_BASE}"
+      api_key: "${VLLM_API_KEY}"
+      timeout: ${VLLM_TIMEOUT_SECONDS}
+
+router_settings:
+  routing_strategy: simple-shuffle

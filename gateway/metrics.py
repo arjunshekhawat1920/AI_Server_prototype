@@ -53,6 +53,12 @@ server_health = Gauge(
     ["server_id"],
     registry=registry,
 )
+backend_health = Gauge(
+    "ai_gateway_backend_health",
+    "Configured model backend health",
+    ["backend", "model_id"],
+    registry=registry,
+)
 failovers = Counter(
     "ai_gateway_failover_events_total",
     "Failover attempts",

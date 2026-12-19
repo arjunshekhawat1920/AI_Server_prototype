@@ -9,14 +9,17 @@ class ApiKeyAuth:
     def __init__(self, allowed_keys: set[str]) -> None:
         self.allowed_keys = allowed_keys
 
-    async def verify(self, x_api_key: str | None = Header(default=None)) -> None:
+    async def verify(
+        self, x_api_key: str | None = Header(default=None)
+    ) -> str | None:
         if not self.allowed_keys:
-            return
+            return None
         if x_api_key not in self.allowed_keys:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing API key",
             )
+        return x_api_key
 
 
 class RateLimiter:

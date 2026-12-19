@@ -1,6 +1,12 @@
 import hashlib
 import json
+import logging
 import os
+
+from redis.exceptions import RedisError
+
+
+logger = logging.getLogger(__name__)
 
 
 class ResponseCache:
@@ -18,6 +24,9 @@ class ResponseCache:
                     decode_responses=True,
                 )
             except ImportError:
+                logger.error(
+                    "response_cache_unavailable reason=redis_package_missing"
+                )
                 self._redis = None
 
     @staticmethod
@@ -31,21 +40,39 @@ class ResponseCache:
             return None
         try:
             value = await self._redis.get(self.key(payload))
-            return json.loads(value) if value else None
-        except Exception:
+        except RedisError as error:
+            logger.warning(
+                "response_cache_read_failed error_type=%s",
+                type(error).__name__,
+            )
             return None
+        if not value:
+            return None
+        try:
+            response = json.loads(value)
+        except json.JSONDecodeError:
+            logger.warning("response_cache_entry_invalid reason=invalid_json")
+            return None
+        if not isinstance(response, dict):
+            logger.warning("response_cache_entry_invalid reason=not_object")
+            return None
+        return response
 
     async def set(self, payload: dict, response: dict) -> None:
         if not self.enabled or self._redis is None:
             return
+        serialized = json.dumps(response)
         try:
             await self._redis.set(
                 self.key(payload),
-                json.dumps(response),
+                serialized,
                 ex=self.ttl,
             )
-        except Exception:
-            return
+        except RedisError as error:
+            logger.warning(
+                "response_cache_write_failed error_type=%s",
+                type(error).__name__,
+            )
 
     async def close(self) -> None:
         if self._redis is not None:

@@ -5,7 +5,7 @@ import uuid
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -19,9 +19,17 @@ from gateway.config import (
     get_server_configs,
 )
 from gateway.health_monitor import HealthMonitor
+from gateway.guardrails import (
+    GuardrailViolation,
+    prompt_injection_risk_flags,
+    validate_input,
+    validate_output,
+)
 from gateway.load_balancer import LoadBalancer
+from gateway.litellm_router import LiteLLMModelRouter, LiteLLMRequestError
 from gateway.metrics import (
     active_requests,
+    backend_health,
     cache_hits,
     cache_misses,
     failovers,
@@ -33,15 +41,18 @@ from gateway.metrics import (
     requests_per_server,
     server_health,
 )
-from gateway.models import GenerateRequest, ServerGenerateRequest
+from gateway.models import GenerateRequest, GenerateResponse, ServerGenerateRequest
 from gateway.security import ApiKeyAuth, RateLimiter
 from gateway.server_registry import ServerRegistry
+from gateway.structured_logging import JsonLogFormatter
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s %(message)s",
-)
 logger = logging.getLogger("ai-gateway")
+logger.setLevel(os.getenv("LOG_LEVEL", "INFO").upper())
+if not logger.handlers:
+    log_handler = logging.StreamHandler()
+    log_handler.setFormatter(JsonLogFormatter())
+    logger.addHandler(log_handler)
+logger.propagate = False
 
 registry = ServerRegistry(get_server_configs())
 load_balancer = LoadBalancer(get_routing_strategy())
@@ -53,6 +64,12 @@ health_monitor = HealthMonitor(
     registry,
     interval_seconds=float(os.getenv("HEALTH_CHECK_INTERVAL_SECONDS", "5")),
 )
+litellm_router = LiteLLMModelRouter()
+default_model_id = os.getenv("DEFAULT_MODEL_ID", "").strip()
+if default_model_id and not litellm_router.supports(default_model_id):
+    raise ValueError(
+        "DEFAULT_MODEL_ID must match a model_name in litellm_config.yaml"
+    )
 
 
 @asynccontextmanager
@@ -88,19 +105,23 @@ async def limit_request_size(request: Request, call_next):
                 }
             },
         )
-        response.headers["X-Request-ID"] = request_id
-        return response
-
-    response = await call_next(request)
+    else:
+        response = await call_next(request)
     response.headers["X-Request-ID"] = request_id
     logger.info(
-        "request_completed request_id=%s method=%s path=%s status=%s "
-        "latency_ms=%.2f",
-        request_id,
-        request.method,
-        request.url.path,
-        response.status_code,
-        (time.monotonic() - started) * 1000,
+        "request_completed",
+        extra={
+            "structured_fields": {
+                "request_id": request_id,
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": response.status_code,
+                "latency_ms": round(
+                    (time.monotonic() - started) * 1000,
+                    2,
+                ),
+            }
+        },
     )
     return response
 
@@ -116,7 +137,6 @@ async def validation_exception_handler(
             "type": item.get("type"),
             "loc": item.get("loc"),
             "msg": item.get("msg"),
-            "input": item.get("input"),
         })
     return JSONResponse(
         status_code=422,
@@ -155,21 +175,30 @@ async def health() -> dict[str, str]:
 
 @app.get("/ready", tags=["operations"])
 async def ready() -> dict:
-    """Gateway readiness based on at least one healthy inference server."""
+    """Gateway readiness based on at least one healthy configured backend."""
     await registry.check_all()
     healthy = [
         server_id
         for server_id, state in registry.states.items()
         if state.healthy
     ]
-    if not healthy:
+    healthy_models = [
+        str(backend["model_id"])
+        for backend in await litellm_router.check_backends(get_health_timeout())
+        if backend["healthy"]
+    ]
+    if not healthy and not healthy_models:
         raise HTTPException(status_code=503, detail="No inference servers are ready")
-    return {"status": "ready", "healthy_servers": healthy}
+    return {
+        "status": "ready",
+        "healthy_servers": healthy,
+        "healthy_models": healthy_models,
+    }
 
 
 @app.get("/servers", tags=["operations"])
 async def servers_status(
-    _auth: None = Depends(auth.verify),
+    _auth: str | None = Depends(auth.verify),
 ) -> dict:
     await registry.check_all()
     status_payload = registry.status()
@@ -178,6 +207,33 @@ async def servers_status(
             1 if state.healthy else 0
         )
     return {"servers": status_payload}
+
+
+@app.get(
+    "/backends",
+    tags=["operations"],
+    dependencies=[Depends(auth.verify)],
+)
+async def backends_status() -> dict[str, object]:
+    await registry.check_all()
+    server_status = registry.status()
+    for server_id, state in registry.states.items():
+        server_health.labels(server_id=server_id).set(
+            1 if state.healthy else 0
+        )
+
+    model_backends = await litellm_router.check_backends(
+        get_health_timeout()
+    )
+    for backend in model_backends:
+        backend_health.labels(
+            backend=str(backend["backend"]),
+            model_id=str(backend["model_id"]),
+        ).set(1 if backend["healthy"] else 0)
+    return {
+        "inference_servers": server_status,
+        "model_backends": model_backends,
+    }
 
 
 @app.get("/metrics", tags=["operations"])
@@ -193,43 +249,202 @@ async def metrics():
     "/v1/generate",
     tags=["inference"],
     summary="Generate an AI response",
+    response_model=GenerateResponse,
 )
 async def generate(
     request: GenerateRequest,
-    _auth: None = Depends(auth.verify),
+    http_request: Request,
+    _auth: str | None = Depends(auth.verify),
     _rate_limit: None = Depends(rate_limiter.check),
 ) -> JSONResponse:
-    request_id = str(uuid.uuid4())
+    try:
+        validate_input(request.prompt)
+    except GuardrailViolation as error:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": error.code, "message": str(error)},
+        ) from error
+
+    request_id = getattr(http_request.state, "request_id", str(uuid.uuid4()))
+    risk_flags = prompt_injection_risk_flags(request.prompt)
+    if risk_flags:
+        logger.warning(
+            "prompt_injection_risk_detected",
+            extra={
+                "structured_fields": {
+                    "request_id": request_id,
+                    "client_name": request.client_name,
+                    "risk_flags": risk_flags,
+                }
+            },
+        )
     started = time.monotonic()
     active_requests.inc()
     gateway_requests.labels(result="attempted").inc()
-    requested_model = request.model or "any"
+    selected_model = request.model or default_model_id or None
+    requested_model = selected_model or "any"
     requests_per_model.labels(model=requested_model).inc()
 
-    cache_payload = request.model_dump()
-    cache_payload["model"] = request.model
-    cached = await cache.get(cache_payload)
-    if cached is not None:
-        cache_hits.inc()
-        cached.setdefault("request_id", request_id)
+    cache_payload = request.model_dump(exclude={"cache_response"})
+    cache_payload["model"] = selected_model
+    cache_payload["cache_scope"] = (
+        f"api-key:{_auth}"
+        if _auth is not None
+        else f"client:{request.client_name}"
+    )
+    should_cache = cache.enabled and request.cache_response
+    cache_status = (
+        "miss"
+        if should_cache
+        else "bypassed"
+        if cache.enabled
+        else "disabled"
+    )
+    if should_cache:
+        cached = await cache.get(cache_payload)
+        if cached is not None:
+            try:
+                cached["response"] = _validated_output(
+                    cached.get("response"),
+                    request_id,
+                    selected_model,
+                )
+            except HTTPException:
+                active_requests.dec()
+                raise
+            cache_hits.inc()
+            cached["request_id"] = request_id
+            cached["cache_status"] = "hit"
+            cached["response_time_ms"] = round(
+                (time.monotonic() - started) * 1000, 2
+            )
+            cached_model = cached.get("model")
+            if (
+                isinstance(cached_model, str)
+                and cached_model in litellm_router.served_models
+            ):
+                cached["model"] = litellm_router.served_models[cached_model]
+            cached.setdefault("requested_model", selected_model)
+            cached.setdefault("backend", cached.get("mode") or "unknown")
+            cached.setdefault("mode", cached.get("backend") or "unknown")
+            cached.setdefault("fallback_used", False)
+            gateway_requests.labels(result="success").inc()
+            gateway_latency.observe(time.monotonic() - started)
+            active_requests.dec()
+            logger.info(
+                "response_cache_hit",
+                extra={
+                    "structured_fields": {
+                        "request_id": request_id,
+                        "client_name": request.client_name,
+                        "model": selected_model,
+                        "cache_status": "hit",
+                    }
+                },
+            )
+            return JSONResponse(status_code=200, content=cached)
+
+        cache_misses.inc()
+
+    logger.info(
+        "response_cache_" + cache_status,
+        extra={
+            "structured_fields": {
+                "request_id": request_id,
+                "client_name": request.client_name,
+                "model": selected_model,
+                "cache_status": cache_status,
+            }
+        },
+    )
+    if selected_model and litellm_router.supports(selected_model):
+        try:
+            completion = await litellm_router.complete(
+                model_id=selected_model,
+                prompt=request.prompt,
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+                top_p=request.top_p,
+            )
+        except LiteLLMRequestError:
+            logger.error(
+                "litellm_request_failed",
+                extra={
+                    "structured_fields": {
+                        "request_id": request_id,
+                        "client_name": request.client_name,
+                        "model": selected_model,
+                    }
+                },
+            )
+            gateway_requests.labels(result="failed").inc()
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": "The selected model could not complete the request",
+                    "model": selected_model,
+                    "request_id": request_id,
+                },
+            ) from None
+        finally:
+            active_requests.dec()
+
+        guarded_response = _validated_output(
+            completion.response,
+            request_id,
+            selected_model,
+        )
+        payload = {
+            "request_id": request_id,
+            "client_name": request.client_name,
+            "server_id": f"litellm-{completion.backend.lower().replace('.', '')}",
+            "model": completion.model,
+            "requested_model": completion.requested_model,
+            "mode": completion.backend,
+            "backend": completion.backend,
+            "response": guarded_response,
+            "response_time_ms": round(
+                (time.monotonic() - started) * 1000, 2
+            ),
+            "cache_status": cache_status,
+            "fallback_used": completion.fallback_used,
+        }
+        elapsed = time.monotonic() - started
+        inference_latency.labels(server_id=payload["server_id"]).observe(elapsed)
+        if should_cache and not completion.fallback_used:
+            await cache.set(cache_payload, payload)
+        requests_per_server.labels(
+            server_id=payload["server_id"],
+            model=completion.model,
+        ).inc()
         gateway_requests.labels(result="success").inc()
         gateway_latency.observe(time.monotonic() - started)
-        active_requests.dec()
-        return JSONResponse(status_code=200, content=cached)
+        logger.info(
+            "litellm_request_completed",
+            extra={
+                "structured_fields": {
+                    "request_id": request_id,
+                    "client_name": request.client_name,
+                    "model": completion.model,
+                    "backend": completion.backend,
+                    "fallback_used": completion.fallback_used,
+                }
+            },
+        )
+        return JSONResponse(status_code=200, content=payload)
 
-    cache_misses.inc()
     await registry.check_all()
-    compatible = registry.compatible_healthy(request.model)
+    compatible = registry.compatible_healthy(selected_model)
 
     if not compatible:
         gateway_requests.labels(result="failed").inc()
         active_requests.dec()
-        if request.model:
+        if selected_model:
             raise HTTPException(
                 status_code=404,
                 detail={
-                    "message": f"No healthy server provides model '{request.model}'",
-                    "model": request.model,
+                    "message": f"No healthy server provides model '{selected_model}'",
+                    "model": selected_model,
                     "request_id": request_id,
                 },
             )
@@ -271,14 +486,52 @@ async def generate(
                     )
                     if response.status_code == 200:
                         payload = response.json()
+                        if not isinstance(payload, dict):
+                            raise ValueError(
+                                "Inference server returned an invalid response"
+                            )
+                        actual_model = payload.get("model")
+                        if not isinstance(actual_model, str) or not actual_model.strip():
+                            raise ValueError(
+                                "Inference server response is missing its model"
+                            )
+                        payload["response"] = _validated_output(
+                            payload.get("response"),
+                            request_id,
+                            selected_model or actual_model,
+                        )
+                        mode = str(payload.get("mode") or "unknown")
+                        payload["server_id"] = server.server_id
                         payload["request_id"] = request_id
-                        await cache.set(cache_payload, payload)
+                        payload["requested_model"] = selected_model
+                        payload["backend"] = mode
+                        payload["mode"] = mode
+                        payload["response_time_ms"] = round(
+                            (time.monotonic() - started) * 1000, 2
+                        )
+                        payload["cache_status"] = cache_status
+                        payload["fallback_used"] = False
+                        if should_cache:
+                            await cache.set(cache_payload, payload)
                         requests_per_server.labels(
                             server_id=server.server_id,
-                            model=str(payload.get("model", "unknown")),
+                            model=actual_model,
                         ).inc()
                         gateway_requests.labels(result="success").inc()
                         gateway_latency.observe(time.monotonic() - started)
+                        logger.info(
+                            "inference_request_completed",
+                            extra={
+                                "structured_fields": {
+                                    "request_id": request_id,
+                                    "client_name": request.client_name,
+                                    "model": actual_model,
+                                    "server_id": server.server_id,
+                                    "backend": mode,
+                                    "cache_status": cache_status,
+                                }
+                            },
+                        )
                         return JSONResponse(status_code=200, content=payload)
 
                     await registry.mark_failed(
@@ -311,3 +564,23 @@ async def generate(
             "failures": failures,
         },
     )
+
+
+def _validated_output(
+    response: object,
+    request_id: str,
+    model: str | None,
+) -> str:
+    try:
+        return validate_output(response)
+    except GuardrailViolation as error:
+        gateway_requests.labels(result="failed").inc()
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": error.code,
+                "message": str(error),
+                "model": model,
+                "request_id": request_id,
+            },
+        ) from error

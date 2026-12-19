@@ -1,11 +1,20 @@
 services:
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   inference-1:
+    profiles: ["ollama"]
     build:
       context: .
       dockerfile: Dockerfile.inference
@@ -18,9 +27,19 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "8001:8001"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 3
     restart: unless-stopped
 
   inference-2:
+    profiles: ["phi"]
     build:
       context: .
       dockerfile: Dockerfile.inference
@@ -33,6 +52,15 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "8002:8001"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 3
     restart: unless-stopped
 
   gateway:
@@ -40,18 +68,42 @@ services:
       context: .
       dockerfile: Dockerfile.gateway
     environment:
-      AI_SERVERS: ai-server-1=http://inference-1:8001,ai-server-2=http://inference-2:8001
-      SERVER_MODELS: ai-server-1=qwen2.5:1.5b,ai-server-2=phi3.5:latest
+      AI_SERVERS: ${COMPOSE_AI_SERVERS:-ai-server-1=http://inference-1:8001}
+      SERVER_MODELS: ${COMPOSE_SERVER_MODELS:-ai-server-1=qwen2.5:1.5b}
       ROUTING_STRATEGY: round_robin
-      CACHE_ENABLED: "true"
+      CACHE_ENABLED: ${CACHE_ENABLED:-false}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-300}
       REDIS_URL: redis://redis:6379/0
       API_KEYS: ${API_KEYS:-}
+      DEFAULT_MODEL_ID: ${DEFAULT_MODEL_ID:-}
+      LITELLM_TIMEOUT_SECONDS: ${LITELLM_TIMEOUT_SECONDS:-120}
+      LITELLM_NUM_RETRIES: ${LITELLM_NUM_RETRIES:-1}
+      LITELLM_FALLBACKS: ${LITELLM_FALLBACKS:-}
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OLLAMA_QWEN_MODEL: ${OLLAMA_QWEN_MODEL:-qwen2.5:0.5b}
+      OLLAMA_LEGACY_MODEL: ${OLLAMA_LEGACY_MODEL:-qwen2.5:1.5b}
+      LLAMACPP_MODEL_NAME: ${LLAMACPP_MODEL_NAME:-SmolLM2-360M-Instruct}
+      LLAMACPP_BASE_URL: http://host.docker.internal:8080
+      LLAMACPP_API_BASE: ${LLAMACPP_API_BASE:-http://host.docker.internal:8080/v1}
+      LLAMACPP_API_KEY: ${LLAMACPP_API_KEY:-not-needed}
+      VLLM_MODEL_NAME: ${VLLM_MODEL_NAME:-Qwen/Qwen2.5-0.5B-Instruct}
+      VLLM_API_BASE: ${VLLM_API_BASE:-http://host.docker.internal:8000/v1}
+      VLLM_TIMEOUT_SECONDS: ${VLLM_TIMEOUT_SECONDS:-120}
+      VLLM_API_KEY: ${VLLM_API_KEY:-not-needed}
     depends_on:
-      - redis
-      - inference-1
-      - inference-2
+      redis:
+        condition: service_healthy
     ports:
       - "8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 10s
+      timeout: 4s
+      retries: 5
     restart: unless-stopped
 
   prometheus:
@@ -78,3 +130,6 @@ services:
     depends_on:
       - prometheus
     restart: unless-stopped
+
+volumes:
+  redis-data:

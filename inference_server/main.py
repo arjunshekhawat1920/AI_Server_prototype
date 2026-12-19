@@ -7,19 +7,39 @@ from pydantic import BaseModel, Field, field_validator
 
 SERVER_ID = os.getenv("SERVER_ID", "ai-server")
 MODEL_MODE = os.getenv("MODEL_MODE", "simulated").lower()
-DEFAULT_MODEL_NAME = (
-    "simulated-backend" if MODEL_MODE == "simulated" else "qwen2.5:1.5b"
+VLLM_MODEL_NAME = os.getenv(
+    "VLLM_MODEL_NAME", "Qwen/Qwen2.5-0.5B-Instruct"
 )
+VLLM_API_KEY = os.getenv("VLLM_API_KEY", "")
+if MODEL_MODE == "simulated":
+    DEFAULT_MODEL_NAME = "simulated-backend"
+elif MODEL_MODE == "llamacpp":
+    DEFAULT_MODEL_NAME = os.getenv(
+        "LLAMACPP_MODEL_NAME", "SmolLM2-360M-Instruct"
+    )
+elif MODEL_MODE == "vllm":
+    DEFAULT_MODEL_NAME = VLLM_MODEL_NAME
+else:
+    DEFAULT_MODEL_NAME = "qwen2.5:1.5b"
 MODEL_NAME = os.getenv("MODEL_NAME", DEFAULT_MODEL_NAME)
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 MODEL_CONTEXT_LENGTH = int(os.getenv("MODEL_CONTEXT_LENGTH", "2048"))
 VLLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+LLAMACPP_BASE_URL = os.getenv(
+    "LLAMACPP_BASE_URL", "http://127.0.0.1:8080"
+).rstrip("/")
+LLAMACPP_API_KEY = os.getenv("LLAMACPP_API_KEY", "")
 INFERENCE_TIMEOUT_SECONDS = float(
     os.getenv("INFERENCE_TIMEOUT_SECONDS", "120")
 )
+VLLM_TIMEOUT_SECONDS = float(
+    os.getenv("VLLM_TIMEOUT_SECONDS", str(INFERENCE_TIMEOUT_SECONDS))
+)
 
-if MODEL_MODE not in {"simulated", "ollama", "vllm"}:
-    raise ValueError("MODEL_MODE must be 'simulated', 'ollama', or 'vllm'")
+if MODEL_MODE not in {"simulated", "ollama", "llamacpp", "vllm"}:
+    raise ValueError(
+        "MODEL_MODE must be 'simulated', 'ollama', 'llamacpp', or 'vllm'"
+    )
 
 app = FastAPI(
     title=f"Inference Server: {SERVER_ID}",
@@ -62,8 +82,55 @@ async def backend_is_ready() -> bool:
                     if isinstance(model, dict)
                 )
 
-            response = await client.get(f"{VLLM_BASE_URL}/health")
-            return response.status_code == 200
+            if MODEL_MODE == "llamacpp":
+                headers = (
+                    {"Authorization": f"Bearer {LLAMACPP_API_KEY}"}
+                    if LLAMACPP_API_KEY
+                    else None
+                )
+                health_response = await client.get(
+                    f"{LLAMACPP_BASE_URL}/health",
+                    headers=headers,
+                )
+                if health_response.status_code != 200:
+                    return False
+                models_response = await client.get(
+                    f"{LLAMACPP_BASE_URL}/v1/models",
+                    headers=headers,
+                )
+                if models_response.status_code != 200:
+                    return False
+                model_data = models_response.json()
+                if not isinstance(model_data, dict):
+                    return False
+                available_models = model_data.get("data", [])
+                return isinstance(available_models, list) and any(
+                    isinstance(model, dict) and model.get("id") == MODEL_NAME
+                    for model in available_models
+                )
+
+            health_response = await client.get(f"{VLLM_BASE_URL}/health")
+            if health_response.status_code != 200:
+                return False
+            headers = (
+                {"Authorization": f"Bearer {VLLM_API_KEY}"}
+                if VLLM_API_KEY
+                else None
+            )
+            models_response = await client.get(
+                f"{VLLM_BASE_URL}/v1/models",
+                headers=headers,
+            )
+            if models_response.status_code != 200:
+                return False
+            model_data = models_response.json()
+            if not isinstance(model_data, dict):
+                return False
+            available_models = model_data.get("data", [])
+            return isinstance(available_models, list) and any(
+                isinstance(model, dict) and model.get("id") == MODEL_NAME
+                for model in available_models
+            )
     except (httpx.HTTPError, TypeError, ValueError):
         return False
 
@@ -120,7 +187,11 @@ async def generate(request: GenerateRequest) -> dict[str, str]:
     else:
         try:
             async with httpx.AsyncClient(
-                timeout=INFERENCE_TIMEOUT_SECONDS
+                timeout=(
+                    VLLM_TIMEOUT_SECONDS
+                    if MODEL_MODE == "vllm"
+                    else INFERENCE_TIMEOUT_SECONDS
+                )
             ) as client:
                 if MODEL_MODE == "ollama":
                     response = await client.post(
@@ -142,8 +213,19 @@ async def generate(request: GenerateRequest) -> dict[str, str]:
                     response.raise_for_status()
                     generated_text = response.json()["message"]["content"]
                 else:
+                    if MODEL_MODE == "llamacpp":
+                        api_base = LLAMACPP_BASE_URL
+                        api_key = LLAMACPP_API_KEY
+                    else:
+                        api_base = VLLM_BASE_URL
+                        api_key = VLLM_API_KEY
+                    headers = (
+                        {"Authorization": f"Bearer {api_key}"}
+                        if api_key
+                        else None
+                    )
                     response = await client.post(
-                        f"{VLLM_BASE_URL}/v1/chat/completions",
+                        f"{api_base}/v1/chat/completions",
                         json={
                             "model": MODEL_NAME,
                             "messages": [
@@ -153,6 +235,7 @@ async def generate(request: GenerateRequest) -> dict[str, str]:
                             "temperature": request.temperature,
                             "top_p": request.top_p,
                         },
+                        headers=headers,
                     )
                     response.raise_for_status()
                     generated_text = response.json()["choices"][0]["message"]["content"]
